@@ -1,5 +1,5 @@
 // Offline cache + cross-origin isolation headers (enables multi-threaded WASM when WebGPU is unavailable).
-const VERSION = 'scanfeuille-v5';
+const VERSION = 'scanfeuille-v6';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/detector.js', 'js/pdf.js', 'js/worker.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',

@@ -56,6 +56,16 @@ Au premier lancement, l’app télécharge le modèle (~32 Mo) et le moteur (~7 
 Pas encore testé sur iPhone : Safari 26 a WebGPU, ce devrait être le cas rapide. Le petit badge en haut du
 viseur indique « IA prête · GPU » ou « · CPU ».
 
+## Mémoire sur iPhone
+
+Safari ferme un onglet qui consomme trop de mémoire et le recharge (« Un problème est survenu à plusieurs
+reprises »). Pour l'éviter :
+- sur GPU compatible (tous les iPhone), le modèle tourne en **float16** : moitié moins de mémoire ;
+- la photo est réduite dès la capture à la taille finale de la page (3000 px), pas de copies en 12 Mpx ;
+- si l'app a quand même été fermée pendant un traitement, elle le détecte au redémarrage et passe en
+  **mode économe** (pages de 2000 px), puis, si ça recommence, **sans IA** (méthode simple).
+  Ajouter `?reset` à l'adresse pour revenir au mode normal.
+
 ## Structure
 
 - `index.html`, `css/app.css`, `js/app.js` : écrans caméra / traitement / vérification / recadrage, export.
@@ -63,14 +73,14 @@ viseur indique « IA prête · GPU » ou « · CPU ».
 - `js/worker.js` : chaîne de traitement dans un Web Worker (perspective, IA, rendu, JPEG).
 - `js/pdf.js` : écriture du PDF (une image JPEG par page, sans dépendance).
 - `sw.js` : cache hors ligne et en-têtes d’isolation.
-- `models/` : DocShadow empaqueté (squelette ONNX + poids int8 par canal, reconstruits en float32 dans le navigateur).
+- `models/` : DocShadow empaqueté (squelettes ONNX float32 et float16 + poids int8 par canal partagés, reconstruits dans le navigateur).
 - `vendor/ort/` : onnxruntime-web 1.31.1 (MIT).
 - `tools/export_model.py` : refait `models/` à partir du modèle ONNX officiel.
 
 ### Refaire le modèle
 
 ```bash
-python3 -m venv /tmp/scanfeuille-venv && /tmp/scanfeuille-venv/bin/pip install onnx onnxruntime numpy
+python3 -m venv /tmp/scanfeuille-venv && /tmp/scanfeuille-venv/bin/pip install onnx onnxruntime numpy onnxconverter-common
 curl -LO https://github.com/fabio-sim/DocShadow-ONNX-TensorRT/releases/download/v1.0.0/docshadow_sd7k.onnx
 /tmp/scanfeuille-venv/bin/python tools/export_model.py docshadow_sd7k.onnx
 ```

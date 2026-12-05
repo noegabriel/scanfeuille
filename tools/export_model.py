@@ -1,9 +1,10 @@
 """Packs DocShadow (MIT, ICCV 2023, https://github.com/CXH-Research/DocShadow-SD7K) for the browser.
 
 Input : docshadow_sd7k.onnx (fp32, 120 MB) from https://github.com/fabio-sim/DocShadow-ONNX-TensorRT/releases
-Output: models/docshadow.skel   the serialized ONNX model with the big weight tensors cut out
-        models/docshadow.q8     those tensors, int8 per-output-channel (~30 MB)
-        models/docshadow.json   layout used by the worker to rebuild the full fp32 model in memory
+Output: models/docshadow_fp32.skel, docshadow_fp16.skel   the serialized ONNX models (float32 / float16)
+                                                         with the big weight tensors cut out
+        models/docshadow.q8     those tensors, int8 per-output-channel, shared by both (~30 MB)
+        models/docshadow.json   layout used by the worker to rebuild a full model in memory
 
 The input shape is fixed to 1×3×512×384 (480×352 page + 16 px reflect padding; landscape pages are
 transposed). The network is size-sensitive: its pyramid wants sides that are multiples of 128 — at
@@ -58,15 +59,19 @@ keep = [o for o in m.opset_import if o.domain in used or o.domain in ('', 'ai.on
 del m.opset_import[:]
 m.opset_import.extend(keep)
 
-# Serialize the full model (weights inline), then cut the big weight tensors out of the byte stream.
-# The browser re-inserts them (dequantized) at the same offsets: protobuf length prefixes stay valid, and
-# ORT gets a plain single-buffer model (≈3× faster session start than the external-data route).
-full = m.SerializeToString()
-if os.environ.get('DUMP_FULL'): open(os.environ['DUMP_FULL'], 'wb').write(full)
-skeleton = bytearray()
+# Two variants of the same network:
+#   fp32 — CPU (WASM) and GPUs without 16-bit float support,
+#   fp16 — GPUs with WebGPU "shader-f16" (all iPhones): half the memory, which matters because iOS Safari
+#          kills a tab that uses too much (the page reloads with "a problem repeatedly occurred").
+#          Measured 73–76 dB PSNR vs fp32. Resize stays fp32 (its scales input must be float).
+from onnxconverter_common import float16
+m16 = float16.convert_float_to_float16(m, keep_io_types=True, op_block_list=['Resize'])
+
+# Serialize each variant (weights inline), then cut the big weight tensors out of the byte stream.
+# The browser re-inserts them (dequantized from one shared int8 file) at the same offsets: protobuf length
+# prefixes stay valid, and ORT gets a plain single-buffer model (≈3× faster to start than external data).
 blob = bytearray()
-segments = []          # in order; 'c' = copy from skeleton, 'q' = int8 tensor to dequantize
-pos = 0
+tensors = {}           # name → {src, rows, cols}: int8 per output channel + float32 scales
 def align():
     while len(blob) % 4: blob.append(0)
 for t in m.graph.initializer:
@@ -75,30 +80,43 @@ for t in m.graph.initializer:
     a = numpy_helper.to_array(t).astype(np.float32)
     if a.size < 1024:
         continue
-    raw = a.tobytes()
-    at = full.find(raw, pos)
-    if at < 0:
-        raise SystemExit(f'tensor {t.name} not found in serialized model')
-    segments.append({'k': 'c', 'src': len(skeleton), 'len': at - pos})
-    skeleton += full[pos:at]
     r = a.reshape(a.shape[0], -1)
     scale = np.abs(r).max(1) / 127
     scale[scale == 0] = 1
     q = np.clip(np.round(r / scale[:, None]), -127, 127).astype(np.int8)
     align()
-    segments.append({'k': 'q', 'rows': int(r.shape[0]), 'cols': int(r.shape[1]), 'src': len(blob)})
+    tensors[t.name] = {'src': len(blob), 'rows': int(r.shape[0]), 'cols': int(r.shape[1])}
     blob += scale.astype(np.float32).tobytes()
     blob += q.tobytes()
-    pos = at + len(raw)
-segments.append({'k': 'c', 'src': len(skeleton), 'len': len(full) - pos})
-skeleton += full[pos:]
+
+def cut(model, dtype):
+    full = model.SerializeToString()
+    skeleton, segments, pos = bytearray(), [], 0
+    for t in model.graph.initializer:
+        if t.name not in tensors:
+            continue
+        raw = numpy_helper.to_array(t).astype(dtype).tobytes()
+        at = full.find(raw, pos)
+        if at < 0:
+            raise SystemExit(f'tensor {t.name} not found in serialized model')
+        segments.append({'k': 'c', 'src': len(skeleton), 'len': at - pos})
+        skeleton += full[pos:at]
+        segments.append({'k': 'q', 't': t.name})
+        pos = at + len(raw)
+    segments.append({'k': 'c', 'src': len(skeleton), 'len': len(full) - pos})
+    skeleton += full[pos:]
+    return full, skeleton, segments
 
 os.makedirs(out_dir, exist_ok=True)
-for old in ('docshadow.onnx', 'docshadow.q8.bin', 'docshadow.q8.json'):
-    p = os.path.join(out_dir, old)
-    if os.path.exists(p): os.remove(p)
-open(os.path.join(out_dir, 'docshadow.skel'), 'wb').write(skeleton)
+for old in os.listdir(out_dir):
+    os.remove(os.path.join(out_dir, old))
+layout = {'q8': len(blob), 'tensors': tensors}
+for name, model, dtype in (('fp32', m, np.float32), ('fp16', m16, np.float16)):
+    full, skeleton, segments = cut(model, dtype)
+    if os.environ.get('DUMP_DIR'): open(os.path.join(os.environ['DUMP_DIR'], f'docshadow_{name}.onnx'), 'wb').write(full)
+    open(os.path.join(out_dir, f'docshadow_{name}.skel'), 'wb').write(skeleton)
+    layout[name] = {'bytes': len(full), 'skel': len(skeleton), 'segments': segments}
+    print(name, 'model', len(full), 'skeleton', len(skeleton))
 open(os.path.join(out_dir, 'docshadow.q8'), 'wb').write(blob)
-json.dump({'bytes': len(full), 'skel': len(skeleton), 'q8': len(blob), 'segments': segments},
-          open(os.path.join(out_dir, 'docshadow.json'), 'w'))
-print('model', len(full), 'skeleton', len(skeleton), 'int8 weights', len(blob), 'tensors', sum(1 for x in segments if x['k'] == 'q'))
+json.dump(layout, open(os.path.join(out_dir, 'docshadow.json'), 'w'))
+print('int8 weights', len(blob), 'tensors', len(tensors))

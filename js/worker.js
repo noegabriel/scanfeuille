@@ -7,7 +7,7 @@ const MAX_SIDE = 3000;          // output page long side (≈ A4 at 360 dpi)
 const MODEL_LONG = 480, MODEL_SHORT = 352, PAD = 16;   // fixed model input (graph exported with a static shape)
 const IN_W = MODEL_SHORT + 2 * PAD, IN_H = MODEL_LONG + 2 * PAD;
 const MODEL_URL = new URL('../models/', import.meta.url).href;
-const MODEL_VERSION = '3';   // bump when models/ change (cache key)
+const MODEL_VERSION = '4';   // bump when models/ change (cache key)
 
 ort.env.wasm.wasmPaths = new URL('../vendor/ort/', import.meta.url).href;
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
@@ -47,52 +47,84 @@ async function fetchWithProgress(url, onBytes) {
   return out;
 }
 
+/** float32 → IEEE half bits (round to nearest even). */
+const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+function toHalf(v) {
+  f32[0] = v;
+  const x = u32[0], sign = (x >>> 16) & 0x8000;
+  let e = ((x >>> 23) & 0xff) - 127 + 15, m = x & 0x7fffff;
+  if (e >= 31) return sign | 0x7c00;
+  if (e <= 0) {
+    if (e < -10) return sign;
+    m = (m | 0x800000) >> (1 - e);
+    return sign | ((m + 0x1000) >> 13);
+  }
+  const h = sign | (e << 10) | (m >> 13);
+  return h + (((m & 0x1fff) > 0x1000 || ((m & 0x1fff) === 0x1000 && (h & 1))) ? 1 : 0);
+}
+
+let q8Promise = null, layoutPromise = null;
+const fetchLayout = () => (layoutPromise ||= fetch(MODEL_URL + 'docshadow.json?v=' + MODEL_VERSION).then(r => r.json()));
+
+/** Rebuilds one full ONNX model in memory: skeleton bytes + tensors dequantized from the shared int8 file. */
+async function buildModel(variant, tick) {
+  const layout = await fetchLayout();
+  const L = layout[variant];
+  q8Promise ||= fetchWithProgress(MODEL_URL + 'docshadow.q8?v=' + MODEL_VERSION, tick);
+  const [skel, q8] = await Promise.all([fetchWithProgress(MODEL_URL + `docshadow_${variant}.skel?v=` + MODEL_VERSION, tick), q8Promise]);
+  const model = new Uint8Array(L.bytes);
+  const view = new DataView(model.buffer);
+  const half = variant === 'fp16';
+  let dst = 0;
+  for (const seg of L.segments) {
+    if (seg.k === 'c') { model.set(skel.subarray(seg.src, seg.src + seg.len), dst); dst += seg.len; continue; }
+    const t = layout.tensors[seg.t];
+    const scales = new Float32Array(q8.buffer, q8.byteOffset + t.src, t.rows);
+    const q = new Int8Array(q8.buffer, q8.byteOffset + t.src + 4 * t.rows, t.rows * t.cols);
+    let i = 0;
+    for (let r = 0; r < t.rows; r++) {
+      const sc = scales[r];
+      if (half) for (let c = 0; c < t.cols; c++, dst += 2) view.setUint16(dst, toHalf(q[i++] * sc), true);
+      else for (let c = 0; c < t.cols; c++, dst += 4) view.setFloat32(dst, q[i++] * sc, true);
+    }
+  }
+  return model;
+}
+
 function loadModel() {
   if (!modelPromise) modelPromise = (async () => {
     post({ type: 'model', state: 'loading', progress: 0 });
-    const layout = await (await fetch(MODEL_URL + 'docshadow.json?v=' + MODEL_VERSION)).json();
-    let got = 0;
-    const tick = n => { got += n; post({ type: 'model', state: 'loading', progress: Math.min(0.99, got / (layout.skel + layout.q8)) }); };
-    const [skel, q8] = await Promise.all([
-      fetchWithProgress(MODEL_URL + 'docshadow.skel?v=' + MODEL_VERSION, tick),
-      fetchWithProgress(MODEL_URL + 'docshadow.q8?v=' + MODEL_VERSION, tick),
-    ]);
-    // Rebuild the full fp32 ONNX model in memory: skeleton bytes + dequantized tensors (int8 per channel → float32).
-    const model = new Uint8Array(layout.bytes);
-    const view = new DataView(model.buffer);
-    let dst = 0;
-    for (const seg of layout.segments) {
-      if (seg.k === 'c') { model.set(skel.subarray(seg.src, seg.src + seg.len), dst); dst += seg.len; continue; }
-      const scales = new Float32Array(q8.buffer, q8.byteOffset + seg.src, seg.rows);
-      const q = new Int8Array(q8.buffer, q8.byteOffset + seg.src + 4 * seg.rows, seg.rows * seg.cols);
-      let s = 0;
-      for (let r = 0; r < seg.rows; r++) {
-        const sc = scales[r];
-        for (let c = 0; c < seg.cols; c++, dst += 4) view.setFloat32(dst, q[s++] * sc, true);
-      }
-    }
-    log('poids prêts');
-    post({ type: 'model', state: 'compiling' });
-    const opts = ep => ({ executionProviders: [ep], graphOptimizationLevel: 'all' });
-    const dummy = () => new Float32Array(3 * IN_W * IN_H).fill(0.8);
-
-    // GPU (WebGPU) when available: one pass ≈ 0.1–0.7 s. Otherwise CPU (WASM, multi-threaded when isolated).
+    const layout = await fetchLayout();
+    // GPU (WebGPU) when available: one pass ≈ 0.1–0.7 s, in float16 when the GPU supports it (every iPhone):
+    // half the memory — iOS Safari kills tabs that use too much. Otherwise CPU (WASM), float32.
     // `?ep=wasm` in the page URL forces the CPU path (testing).
-    const start = async ep => {
-      let t = performance.now();
-      const sess = await ort.InferenceSession.create(model, opts(ep));
-      log(`session ${ep} ${Math.round(performance.now() - t)} ms`);
-      t = performance.now();
-      await runModel(dummy(), sess);      // warm-up: compiles the GPU shaders once
-      passMs = performance.now() - t;
-      log(`passe ${ep} ${Math.round(passMs)} ms`);
-      session = sess; backend = ep;
-    };
-    if (self.navigator.gpu && forcedEp !== 'wasm') {
-      try { if (await navigator.gpu.requestAdapter()) await start('webgpu'); }
-      catch (e) { log('WebGPU indisponible : ' + (e && e.message || e)); }
+    let adapter = null;
+    if (self.navigator.gpu && forcedEp !== 'wasm') adapter = await navigator.gpu.requestAdapter().catch(() => null);
+    const plan = adapter ? [['webgpu', adapter.features.has('shader-f16') ? 'fp16' : 'fp32'], ['wasm', 'fp32']] : [['wasm', 'fp32']];
+
+    let got = 0;
+    const total = layout.q8 + layout[plan[0][1]].skel;
+    const tick = n => { got += n; post({ type: 'model', state: 'loading', progress: Math.min(0.99, got / total) }); };
+    const opts = ep => ({ executionProviders: [ep], graphOptimizationLevel: 'all',
+                          enableCpuMemArena: false, enableMemPattern: ep !== 'wasm' ? false : true });
+    for (const [ep, variant] of plan) {
+      try {
+        let model = await buildModel(variant, tick);
+        post({ type: 'model', state: 'compiling' });
+        let t = performance.now();
+        const sess = await ort.InferenceSession.create(model, opts(ep));
+        model = null;                                   // let the 60–120 MB buffer go before the warm-up
+        log(`session ${ep} ${variant} ${Math.round(performance.now() - t)} ms`);
+        t = performance.now();
+        await runModel(new Float32Array(3 * IN_W * IN_H).fill(0.8), sess);   // warm-up: compiles the GPU shaders
+        passMs = performance.now() - t;
+        log(`passe ${ep} ${Math.round(passMs)} ms`);
+        session = sess; backend = ep;
+        break;
+      } catch (e) { log(`${ep} ${variant} indisponible : ` + (e && e.message || e)); }
     }
-    if (!session) await start('wasm');
+    q8Promise = null;                                   // the int8 file is no longer needed
+    if (!session) throw new Error('aucun moteur disponible');
     post({ type: 'model', state: 'ready', backend, passMs: Math.round(passMs) });
     return session;
   })().catch(e => {
@@ -151,7 +183,7 @@ async function processPage(m) {
   }
 
   // 1. Flatten
-  let page = flatten(bitmap, isFull(quad) ? quad : quadInset(quad, 0.012));
+  let page = flatten(bitmap, isFull(quad) ? quad : quadInset(quad, 0.012), m.maxSide);
   bitmap.close?.();
   const t1 = performance.now();
 
@@ -212,13 +244,13 @@ function squareToQuad(p) {
 }
 
 /** Maps the 4 corners onto a flat rectangle. Areas of the sheet beyond the photo become white paper. */
-function flatten(bitmap, quad) {
+function flatten(bitmap, quad, maxSide = MAX_SIDE) {
   const W0 = bitmap.width, H0 = bitmap.height;
   const P = quad.map(p => ({ x: p.x * W0, y: p.y * H0 }));
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   let w = Math.max(dist(P[0], P[1]), dist(P[3], P[2]));
   let h = Math.max(dist(P[0], P[3]), dist(P[1], P[2]));
-  const s = Math.min(1, MAX_SIDE / Math.max(w, h));
+  const s = Math.min(1, maxSide / Math.max(w, h));
   w = Math.max(16, Math.round(w * s)); h = Math.max(16, Math.round(h * s));
 
   if (isFull(quad)) {

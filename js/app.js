@@ -21,19 +21,54 @@ const pending = new Map();
 let nextId = 1;
 worker.onmessage = ({ data: m }) => {
   if (m.type === 'log') { console.info('[ScanFeuille]', m.text); return; }
-  if (m.type === 'model') { state.model = { ...state.model, ...m }; renderModelStatus(); return; }
+  if (m.type === 'model') {
+    state.model = { ...state.model, ...m };
+    if (m.state === 'compiling') markBusy('model', true);   // the memory-hungry part
+    if (m.state === 'ready' || m.state === 'error') markBusy('model', false);
+    renderModelStatus(); return;
+  }
   const p = pending.get(m.id);
   if (!p) return;
   pending.delete(m.id);
   m.type === 'error' ? p.reject(new Error(m.message)) : p.resolve(m);
 };
 worker.onerror = e => console.error('worker', e);
+
+// ───────────────────────── Memory safety ─────────────────────────
+// iOS Safari kills a tab that uses too much memory and reloads it ("a problem repeatedly occurred").
+// A marker is stored while the model starts and while a page is processed; if it is still there at the next
+// start, the tab died: step down to a lighter mode (1: pages ≤ 2000 px, 2: no neural network).
+const qs = new URLSearchParams(location.search);
+if (qs.has('reset')) { localStorage.removeItem('sf-safe'); localStorage.removeItem('sf-busy'); }
+let SAFE = Number(localStorage.getItem('sf-safe') || 0);
+const crashedDuring = localStorage.getItem('sf-busy');
+if (crashedDuring) {
+  SAFE = Math.min(2, SAFE + 1);
+  localStorage.setItem('sf-safe', String(SAFE));
+  localStorage.removeItem('sf-busy');
+}
+const LIMITS = { maxSide: SAFE >= 1 ? 2000 : 3000, useModel: SAFE < 2 };
+const busy = new Set();
+// A normal close/reload fires pagehide; a tab killed for memory does not.
+window.addEventListener('pagehide', () => localStorage.removeItem('sf-busy'));
+window.addEventListener('pageshow', () => { if (busy.size) localStorage.setItem('sf-busy', [...busy].join(',')); });
+function markBusy(tag, on) {
+  on ? busy.add(tag) : busy.delete(tag);
+  if (busy.size) localStorage.setItem('sf-busy', [...busy].join(',')); else localStorage.removeItem('sf-busy');
+}
+
 function runWorker(msg, transfer) {
   const id = nextId++;
-  return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); worker.postMessage({ ...msg, id }, transfer); });
+  const tag = 'process' + id;
+  if (msg.type === 'process') { markBusy(tag, true); msg = { maxSide: LIMITS.maxSide, useModel: LIMITS.useModel, ...msg }; }
+  return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); worker.postMessage({ ...msg, id }, transfer); })
+    .finally(() => markBusy(tag, false));
 }
-const qs = new URLSearchParams(location.search);
-worker.postMessage({ type: 'init', ep: qs.get('ep') });   // downloads (or reads from cache) and warms up the shadow model
+if (LIMITS.useModel) {
+  worker.postMessage({ type: 'init', ep: qs.get('ep') });   // downloads (or reads from cache) and warms up the shadow model
+} else {
+  state.model = { state: 'off' };
+}
 
 // ───────────────────────── Screens ─────────────────────────
 
@@ -66,7 +101,7 @@ async function startCamera() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: SAFE ? 2560 : 3264 }, height: { ideal: SAFE ? 1920 : 2448 } },
     });
     if (state.screen !== 'camera') { stopCamera(); return; }
     track = stream.getVideoTracks()[0];
@@ -172,7 +207,7 @@ async function capture() {
   renderHint();
   try {
     const hint = live.quad;
-    const bitmap = await createImageBitmap(video);
+    const bitmap = await capped(video, video.videoWidth, video.videoHeight);
     drawProcessingPreview(bitmap);
     await addPhoto(bitmap, { hint, original: null });
   } catch (e) {
@@ -252,27 +287,41 @@ function renderModelStatus() {
     text = m.backend === 'webgpu' ? 'IA prête · GPU' : 'IA prête · CPU';
     chipTimer = setTimeout(() => chip.classList.add('fade'), 2500);
   } else if (m.state === 'error') text = 'IA indisponible · mode simple';
+  else if (m.state === 'off') text = 'Mode économe · sans IA';
   chip.hidden = !text;
   label.textContent = text;
   const sub = $('processing-sub');
   if (state.screen === 'processing') {
     sub.textContent = m.state === 'loading' ? `Premier lancement : téléchargement du modèle IA (${Math.round(m.progress * 100)} %)`
-                    : m.state === 'compiling' ? 'Préparation du modèle IA…' : 'Suppression des ombres par IA';
+                    : m.state === 'compiling' ? 'Préparation du modèle IA…'
+                    : m.state === 'off' ? 'Méthode simple (mode économe)' : 'Suppression des ombres par IA';
   }
 }
 
 // ───────────────────────── Pages ─────────────────────────
 
+/** Bitmap of `src`, at most LIMITS.maxSide on its long side: pages are never bigger, so no 12-Mpx copies. */
+async function capped(src, w, h) {
+  const s = Math.min(1, LIMITS.maxSide / Math.max(w, h));
+  if (s >= 1) return createImageBitmap(src);
+  return createImageBitmap(src, { resizeWidth: Math.round(w * s), resizeHeight: Math.round(h * s), resizeQuality: 'high' });
+}
+
 async function decodeImage(blob) {
-  try { return await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
+  let full;
+  try { full = await createImageBitmap(blob, { imageOrientation: 'from-image' }); }
   catch {
     // Fallback (e.g. HEIC on some browsers): let an <img> decode it.
     const url = URL.createObjectURL(blob);
     try {
       const img = new Image(); img.src = url; await img.decode();
-      return await createImageBitmap(img);
+      return await capped(img, img.naturalWidth, img.naturalHeight);
     } finally { URL.revokeObjectURL(url); }
   }
+  if (Math.max(full.width, full.height) <= LIMITS.maxSide) return full;
+  const small = await capped(full, full.width, full.height);
+  full.close();
+  return small;
 }
 
 function drawProcessingPreview(bitmap) {
@@ -617,6 +666,11 @@ $('alert-ok').onclick = () => { $('alert').hidden = true; };
 // ───────────────────────── Start ─────────────────────────
 
 show('camera');
+if (crashedDuring) {
+  showAlert('Mémoire insuffisante', SAFE >= 2
+    ? 'Safari a fermé l’app faute de mémoire. L’IA anti-ombres est désactivée sur cet appareil ; la méthode simple reste disponible. (Ajoutez ?reset à l’adresse pour réessayer.)'
+    : 'Safari a fermé l’app faute de mémoire. Elle passe en mode économe (pages de 2000 px) et réessaie avec l’IA.');
+}
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('sw.js').then(reg => {
     // First visit: reload once the worker controls the page so cross-origin isolation (multi-threaded WASM) kicks in.
