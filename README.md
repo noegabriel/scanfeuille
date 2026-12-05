@@ -25,7 +25,11 @@ Ici :
 3. Balance des blancs sur le papier, puis une courbe qui **assombrit les tons moyens** (gamma > 1) au lieu
    d’éclaircir : le papier devient blanc et les traits de crayon gagnent en contraste.
 
-## Lancer
+## En ligne
+
+https://noegabriel.github.io/scanfeuille/ (GitHub Pages, dépôt `noegabriel/scanfeuille`). Pour mettre à jour : `git push` depuis `web/`.
+
+## Lancer en local
 
 ```bash
 cd web
