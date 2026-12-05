@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>ScanFeuille</title>
+  <meta name="theme-color" content="#000000">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ScanFeuille">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="modulepreload" href="js/app.js">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-bolt-slash" viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M3 3l18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12z" fill="currentColor"/></symbol>
+      <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 1-2.6-5.9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 6h16M9 6V4h6v2M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14M10 10v8M14 10v8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 3v12M8 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 10H6a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1h-2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="8.5" cy="10" r="1.6" fill="currentColor"/><path d="M4 17l5-5 4 4 2.5-2.5L20 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+      <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 7h3l2-3h6l2 3h3a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z" fill="currentColor"/><circle cx="12" cy="13" r="4" fill="#fff"/><circle cx="12" cy="13" r="2.6" fill="currentColor"/></symbol>
+      <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 2l2.2 6.3L20.5 10l-6.3 2.2L12 18.5l-2.2-6.3L3.5 10l6.3-1.7z" fill="currentColor"/></symbol>
+    </defs>
+  </svg>
+
+  <!-- ─────────── Caméra ─────────── -->
+  <section id="camera" class="screen camera" hidden>
+    <header class="cam-top">
+      <button id="torch" class="icon-btn" aria-label="Allumer la lampe" hidden><svg><use href="#i-bolt-slash"/></svg></button>
+      <span class="cam-top-spacer"></span>
+      <div id="ai-chip" class="ai-chip" hidden><svg><use href="#i-sparkle"/></svg><span></span></div>
+      <span class="cam-top-spacer"></span>
+      <button id="auto-toggle" class="pill on" aria-label="Capture automatique activée">AUTO</button>
+    </header>
+    <div id="viewport" class="viewport">
+      <video id="video" playsinline muted autoplay></video>
+      <svg id="overlay" class="overlay"><polygon id="quad-fill"/><polygon id="quad-line"/></svg>
+      <div class="hint-wrap"><div id="hint" class="hint">Cadrez la feuille avec ses bords, ou appuyez pour tout scanner</div></div>
+      <div id="flash" class="flash"></div>
+      <div id="cam-error" class="cam-error" hidden>
+        <svg class="big-icon"><use href="#i-camera"/></svg>
+        <h2>Accès à l’appareil photo nécessaire</h2>
+        <p id="cam-error-text">L’app scanne vos documents uniquement dans le navigateur. Rien n’est envoyé sur Internet.</p>
+        <button id="cam-retry" class="btn prominent">Réessayer</button>
+      </div>
+    </div>
+    <footer class="cam-bottom">
+      <div class="slot">
+        <button id="thumb-btn" class="thumb-btn" aria-label="Voir les pages" hidden>
+          <img id="thumb-img" alt=""><span id="thumb-badge" class="badge">1</span>
+        </button>
+      </div>
+      <button id="shutter" class="shutter" aria-label="Scanner">
+        <svg viewBox="0 0 78 78"><circle class="ring" cx="39" cy="39" r="37"/><circle id="steady-ring" class="steady" cx="39" cy="39" r="37"/></svg>
+        <span class="shutter-core"></span>
+      </button>
+      <div class="slot right">
+        <button id="import-btn" class="icon-btn round" aria-label="Importer des photos"><svg><use href="#i-photo"/></svg></button>
+      </div>
+    </footer>
+    <input id="file-input" type="file" accept="image/*" multiple hidden>
+  </section>
+
+  <!-- ─────────── Traitement ─────────── -->
+  <section id="processing" class="screen processing" hidden>
+    <canvas id="processing-preview"></canvas>
+    <div class="processing-center">
+      <div class="spinner large"></div>
+      <div class="processing-title">Redressement et nettoyage…</div>
+      <div id="processing-sub" class="processing-sub"></div>
+    </div>
+  </section>
+
+  <!-- ─────────── Vérification ─────────── -->
+  <section id="review" class="screen review" hidden>
+    <header class="navbar">
+      <button id="new-btn" class="nav-text">Nouveau</button>
+      <h1 id="review-title">1 page</h1>
+      <div class="nav-icons">
+        <button id="crop-btn" class="icon-btn blue" aria-label="Recadrer"><svg><use href="#i-crop"/></svg></button>
+        <button id="rotate-btn" class="icon-btn blue" aria-label="Pivoter"><svg><use href="#i-rotate"/></svg></button>
+        <button id="delete-btn" class="icon-btn red" aria-label="Supprimer la page"><svg><use href="#i-trash"/></svg></button>
+      </div>
+    </header>
+    <div id="pager" class="pager"></div>
+    <div class="filters" role="radiogroup" aria-label="Rendu">
+      <div class="segmented">
+        <button data-filter="color" role="radio" class="seg on">Couleur</button>
+        <button data-filter="gray" role="radio" class="seg">Gris</button>
+        <button data-filter="original" role="radio" class="seg">Original</button>
+      </div>
+    </div>
+    <div id="thumbs" class="thumbs"></div>
+    <footer class="actions">
+      <button id="add-btn" class="btn bordered"><svg><use href="#i-plus"/></svg>Ajouter une page</button>
+      <button id="export-btn" class="btn prominent"><svg><use href="#i-share"/></svg><span>OK · Exporter PDF</span></button>
+    </footer>
+  </section>
+
+  <!-- ─────────── Recadrage ─────────── -->
+  <section id="crop" class="screen crop" hidden>
+    <header class="navbar dark">
+      <button id="crop-cancel" class="nav-text">Annuler</button>
+      <button id="crop-full" class="nav-text small">Page entière</button>
+      <button id="crop-done" class="nav-text bold">Valider</button>
+    </header>
+    <div id="crop-area" class="crop-area">
+      <img id="crop-img" alt="">
+      <svg id="crop-svg" class="crop-svg"><polygon id="crop-fill"/><polygon id="crop-line"/></svg>
+      <div id="loupe" class="loupe" hidden><canvas width="220" height="220"></canvas></div>
+    </div>
+  </section>
+
+  <!-- Feuille d’actions / alerte -->
+  <div id="sheet" class="sheet-backdrop" hidden>
+    <div class="sheet">
+      <div class="sheet-group">
+        <div class="sheet-head"><strong id="sheet-title"></strong><span id="sheet-msg"></span></div>
+        <button id="sheet-action" class="sheet-btn destructive"></button>
+      </div>
+      <button id="sheet-cancel" class="sheet-btn cancel">Annuler</button>
+    </div>
+  </div>
+  <div id="alert" class="alert-backdrop" hidden>
+    <div class="alert"><strong id="alert-title"></strong><p id="alert-msg"></p><button id="alert-ok">OK</button></div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
